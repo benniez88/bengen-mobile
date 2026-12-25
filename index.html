@@ -206,6 +206,10 @@ body.hide-nav .bottom-nav{display:none;}
 .vm-vbtn{flex-shrink:0;width:44px;border-radius:10px;border:1px solid var(--border2);background:var(--bg3);
   color:var(--pn);font-size:16px;cursor:pointer;}
 .vm-vbtn:active{background:var(--bg4);}
+.tm-bar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-top:-6px;}
+.tm-bar .vm-hint{flex:1 1 180px;line-height:1.5;}
+.tm-btns{display:flex;gap:6px;flex-wrap:wrap;}
+.tm-btns .copy-btn:disabled{opacity:.55;}
 .vm-sec{font-size:12px;font-weight:700;color:var(--pn);text-transform:uppercase;letter-spacing:.5px;
   display:flex;justify-content:space-between;align-items:center;}
 .vm-takes{display:flex;flex-direction:column;gap:10px;}
@@ -686,6 +690,13 @@ body.ap-lock{overflow:hidden;}
             <select id="vm-model"></select>
           </div>
         </div>
+        <div class="tm-bar">
+          <span class="vm-hint" id="tm-status"></span>
+          <span class="tm-btns">
+            <button class="copy-btn" id="tm-main">⭐ ตั้งเป็นตัวหลัก</button>
+            <button class="copy-btn" id="tm-check">🔄 เช็กรุ่นใหม่</button>
+          </span>
+        </div>
 
         <button class="btn btn-primary" id="vm-gen" disabled>🎙️ สร้างเสียง</button>
 
@@ -696,7 +707,7 @@ body.ap-lock{overflow:hidden;}
 
       <!-- ── Batch: ดึงรายการจาก Sheet ── -->
       <div class="vm-pane" id="voice-pane-batch">
-      <div class="tab-intro">ดึงรายการที่มีบทพากย์รอสร้างเสียงจาก Sheet เลือกรายการ แล้วกดเริ่ม ระบบจะสลับโมเดลอัตโนมัติถ้าเจอ Limit</div>
+      <div class="tab-intro">ดึงรายการที่มีบทพากย์รอสร้างเสียงจาก Sheet เลือกรายการ แล้วกดเริ่ม ระบบจะสลับโมเดลอัตโนมัติถ้าเจอ Limit หรือโมเดลไม่ส่งเสียงกลับมา</div>
 
       <div class="field-row">
         <div>
@@ -1242,6 +1253,7 @@ function saveSettings() {
   localStorage.setItem('bengen_apps_url', appsUrl);
   localStorage.setItem('bengen_upload_url', uploadUrl);
   localStorage.setItem('bengen_gemini_key', geminiKey);
+  tmRefresh(false);
   toggleSettings(false);
   toast('✅ บันทึกแล้ว');
   loadReadyList();
@@ -1591,6 +1603,180 @@ function blobToDataUrl(blob) {
 // ═══════════════════════════════════════
 const TTS_MODELS = ['gemini-3.1-flash-tts-preview', 'gemini-2.5-flash-preview-tts'];
 let exhaustedModels = new Set();
+
+// ── รายชื่อโมเดล TTS: ดึงจาก Google วันละครั้ง ──
+// รุ่นใหม่แค่ขึ้นในช่องเลือกพร้อมป้าย "ใหม่" ไม่ถูกใช้เองจนกว่าผู้ใช้จะเลือก
+const TM_LS_KEY   = 'bengen_tts_models';
+const TM_DAY      = 24 * 60 * 60 * 1000;
+const TM_RETRIES  = 2;       // ไม่ได้เสียงกลับมา → ลองโมเดลเดิมซ้ำอีกกี่ครั้งก่อนสลับ
+const TM_RETRY_MS = 1500;
+let tmState = { at: 0, list: [], main: '', used: [], dead: [] };   // used = เคยสร้างเสียงสำเร็จบนเครื่องนี้ (ล่าสุดก่อน)
+let tmBusy = false;
+
+function tmLoad() {
+  try {
+    const j = JSON.parse(localStorage.getItem(TM_LS_KEY) || '{}') || {};
+    ['list', 'used', 'dead'].forEach(k => { if (Array.isArray(j[k])) tmState[k] = j[k]; });
+    tmState.at = +j.at || 0;
+    tmState.main = typeof j.main === 'string' ? j.main : '';
+  } catch (e) {}
+}
+function tmSave() { try { localStorage.setItem(TM_LS_KEY, JSON.stringify(tmState)); } catch (e) {} }
+
+function tmVersion(id) { const m = /gemini-(\d+(?:\.\d+)?)/.exec(id); return m ? parseFloat(m[1]) : 0; }
+// ตั้งแต่ 3.8 สไตล์ต้องส่งแยกจากบท ไม่งั้นโมเดลอ่านสไตล์ออกเสียง
+function tmIsNewGen(id) { return tmVersion(id) > 3.1; }
+function tmTrusted(id) { return TTS_MODELS.includes(id) || tmState.used.includes(id); }
+function tmListed(id) { return !tmState.list.length || tmState.list.some(x => x.id === id); }
+function tmIsNew(id) { return tmIsNewGen(id) && !tmState.used.includes(id); }
+
+// รุ่นที่ให้เลือกได้ — ใหม่สุดก่อน
+function tmChoices() {
+  const ids = tmState.list.length
+    ? [...new Set([...tmState.list.map(x => x.id), ...tmState.used, tmState.main].filter(Boolean))]
+    : [...new Set([...TTS_MODELS, ...tmState.used, tmState.main].filter(Boolean))];
+  return ids.filter(id => !tmState.dead.includes(id))
+    .sort((a, b) => tmVersion(b) - tmVersion(a) || a.localeCompare(b));
+}
+function tmMain() {
+  const c = tmChoices();
+  if (c.includes(tmState.main)) return tmState.main;
+  return tmState.used.find(m => c.includes(m)) || TTS_MODELS.find(m => c.includes(m)) || c[0] || TTS_MODELS[0];
+}
+// ลำดับที่จะลอง: ตัวที่เลือก → ตัวหลัก → ตัวที่เคยใช้ได้ → ตัวที่มากับแอป (ไม่มีรุ่นที่ยังไม่เคยลอง)
+function tmQueue(first) {
+  return [...new Set([first, tmState.main, ...tmState.used, ...TTS_MODELS])]
+    .filter(m => m && (m === first || (tmTrusted(m) && !tmState.dead.includes(m))));
+}
+function tmMarkUsed(id) {
+  if (tmState.used[0] === id && !tmState.dead.includes(id)) return;
+  tmState.used = [id, ...tmState.used.filter(m => m !== id)].slice(0, 8);
+  tmState.dead = tmState.dead.filter(m => m !== id);
+  tmSave(); tmRender();
+}
+function tmMarkDead(id) {
+  if (!tmState.dead.includes(id)) tmState.dead.push(id);
+  tmSave(); tmRender();
+}
+
+function tmRender() {
+  const ids = tmChoices(), main = tmMain();
+  const html = ids.map(id => `<option value="${escapeHtml(id)}">${id === main ? '⭐ ' : ''}${escapeHtml(vmModelLabel(id))}` +
+    `${tmIsNew(id) ? ' 🆕 ใหม่' : ''}${tmListed(id) ? '' : ' (อาจปิดแล้ว)'}</option>`).join('');
+  ['tts-model', 'vm-model'].forEach(sel => {
+    const el = $(sel), cur = el.value;
+    el.innerHTML = html;
+    el.value = ids.includes(cur) ? cur : main;
+  });
+  tmPaintBar();
+}
+function tmPaintBar() {
+  const main = tmMain(), cur = $('vm-model').value;
+  const nNew = tmChoices().filter(tmIsNew).length;
+  const d = tmState.at ? new Date(tmState.at) : null;
+  const when = d ? `เช็กล่าสุด ${d.getDate()}/${d.getMonth() + 1} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}` : 'ยังไม่ได้เช็กรุ่นใหม่';
+  $('tm-status').textContent = `ตัวหลัก: ${vmModelLabel(main)} · ${when}` + (nNew ? ` · มีรุ่นใหม่ ${nNew} ตัว` : '');
+  $('tm-main').disabled = cur === main && tmState.main === main;
+  $('tm-main').textContent = $('tm-main').disabled ? '⭐ เป็นตัวหลักอยู่' : '⭐ ตั้งเป็นตัวหลัก';
+  $('tm-check').disabled = tmBusy;
+  $('tm-check').textContent = tmBusy ? 'กำลังเช็ก…' : '🔄 เช็กรุ่นใหม่';
+}
+
+async function tmRefresh(force) {
+  if (tmBusy) return;
+  if (!geminiKey) {
+    if (force) { toast('⚠️ ตั้งค่า Gemini API Key ก่อนครับ'); toggleSettings(true); }
+    return;
+  }
+  if (!force && Date.now() - tmState.at < TM_DAY) return;
+  tmBusy = true; tmPaintBar();
+  try {
+    const before = new Set(tmChoices());
+    const found = [];
+    let token = '';
+    for (let page = 0; page < 10; page++) {
+      const res = await fetchWithTimeout(
+        `https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000&key=${encodeURIComponent(geminiKey)}` +
+        (token ? `&pageToken=${encodeURIComponent(token)}` : ''), {}, 20000, 'Gemini');
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error?.message || `HTTP ${res.status}`);
+      for (const m of data.models || []) {
+        const id = String(m.name || '').replace(/^models\//, '');
+        const methods = m.supportedGenerationMethods;
+        if (!/^gemini-[\w.-]+$/.test(id) || !/tts/i.test(id)) continue;
+        if (Array.isArray(methods) && !methods.includes('generateContent')) continue;
+        found.push({ id, label: String(m.displayName || '') });
+      }
+      token = data.nextPageToken || '';
+      if (!token) break;
+    }
+    if (!found.length) throw new Error('ไม่พบโมเดลเสียงในรายชื่อ');
+    tmState.list = found;
+    tmState.at = Date.now();
+    tmState.dead = tmState.dead.filter(id => !found.some(f => f.id === id));   // กลับมาอยู่ในรายชื่อแล้ว
+    tmSave(); tmRender();
+    const fresh = tmChoices().filter(id => !before.has(id) && tmIsNew(id));
+    if (fresh.length) toast(`🆕 เจอโมเดลเสียงใหม่: ${fresh.map(vmModelLabel).join(', ')}`, 4000);
+    else if (force) toast('✅ เช็กแล้ว ไม่มีรุ่นใหม่เพิ่ม');
+  } catch (err) {
+    if (force) toast('❌ เช็กรุ่นใหม่ไม่สำเร็จ: ' + err.message, 4000);   // เช็กเงียบๆ ไม่ผ่าน → ใช้รายชื่อเดิมต่อ
+  } finally {
+    tmBusy = false; tmPaintBar();
+  }
+}
+
+function tmSetMain() {
+  const id = $('vm-model').value;
+  if (!id) return;
+  tmState.main = id;
+  tmSave();
+  $('tts-model').value = id;
+  tmRender();
+  toast(`⭐ ตั้ง ${vmModelLabel(id)} เป็นตัวหลักแล้ว`);
+}
+
+function tmInit() {
+  tmLoad();
+  // ครั้งแรก: ใช้โมเดลที่เลือกไว้ล่าสุดในหน้า Manual เป็นตัวหลัก
+  if (!tmState.main) tmState.main = vmLoadPrefs().model || TTS_MODELS[0];
+  tmRender();
+  $('vm-model').value = tmMain();
+  $('tts-model').value = tmMain();
+  $('vm-model').addEventListener('change', tmPaintBar);
+  $('tm-main').addEventListener('click', tmSetMain);
+  $('tm-check').addEventListener('click', () => tmRefresh(true));
+  tmPaintBar();
+  tmRefresh(false);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) tmRefresh(false); });
+}
+
+// เรียกโมเดลเดียว: ไม่ได้เสียง/เซิร์ฟเวอร์รวน → ลองซ้ำก่อน
+async function ttsCall(text, voice, model, style, onRetry) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const b64 = await callGeminiTTS(text, voice, geminiKey, model, style);
+      tmMarkUsed(model);
+      return b64;
+    } catch (err) {
+      if (err.httpStatus === 404) tmMarkDead(model);
+      const again = (err.noAudio && !err.blocked) || err.httpStatus >= 500;
+      if (!again || attempt >= TM_RETRIES) throw err;
+      onRetry && onRetry(attempt + 1, model);
+      await new Promise(r => setTimeout(r, TM_RETRY_MS));
+    }
+  }
+}
+// ควรลองโมเดลถัดไปไหม — ยกเว้น key ผิด/ไม่มีสิทธิ์/เน็ตหลุด ซึ่งเปลี่ยนโมเดลก็ไม่ช่วย
+function ttsCanSwitch(err) {
+  if (/API key/i.test(err.message || '')) return false;
+  return vmIsRateLimit(err) || !!err.noAudio || err.httpStatus >= 500 || err.httpStatus === 404 || err.httpStatus === 400;
+}
+function ttsWhy(err) {
+  if (vmIsRateLimit(err)) return 'ติด Limit';
+  if (err.noAudio) return 'ไม่ส่งเสียงกลับมา';
+  if (err.httpStatus === 404) return 'ถูกปิดแล้ว';
+  return 'ใช้ไม่ได้ตอนนี้';
+}
 let voicePendingRows = [];
 let batchRunning = false;
 let batchStopRequested = false;
@@ -1626,8 +1812,9 @@ let vpBusy    = null;    // ชื่อเสียงที่กำลัง�
 const vpCache = new Map();   // key → blob URL (ในหน่วยความจำ)
 let vpKeys    = new Set();   // key ที่มีใน IndexedDB แล้ว (ฟังซ้ำฟรี)
 
-function vmModelLabel(m) { return VM_MODEL_LABEL[m] || m; }
-function vmTtsText(text, style) { return style ? `${style}: ${text}` : text; }
+function vmModelLabel(m) {
+  return VM_MODEL_LABEL[m] || (tmState.list.find(x => x.id === m) || {}).label || m;
+}
 function vmIsRateLimit(err) {
   return err.httpStatus === 429 || /429|RESOURCE_EXHAUSTED|exceeded your current quota/i.test(err.message || '');
 }
@@ -1745,16 +1932,19 @@ function vmPlay(key, url, onDone) {
   });
 }
 
-// ── สร้างเสียงด้วย Gemini (สลับโมเดลเองถ้าติด Limit) ──
-async function vmTts(text, voice, model, allowFallback) {
-  const queue = allowFallback ? [model, ...TTS_MODELS.filter(m => m !== model)] : [model];
-  let lastErr;
+// ── สร้างเสียงด้วย Gemini (ลองซ้ำ แล้วสลับโมเดลเองถ้าติด Limit หรือไม่ได้เสียง) ──
+async function vmTts(text, voice, model, allowFallback, style, onStep) {
+  const queue = allowFallback ? tmQueue(model) : [model];
+  let lastErr, firstErr;
   for (const m of queue) {
     try {
-      return { pcm: vmPcmFromBase64(await callGeminiTTS(text, voice, geminiKey, m)), model: m };
+      if (m !== model && onStep) onStep(`สลับไป ${vmModelLabel(m)}…`);
+      const b64 = await ttsCall(text, voice, m, style, n => onStep && onStep(`ไม่ได้เสียง ลองซ้ำ ${n}/${TM_RETRIES}…`));
+      return { pcm: vmPcmFromBase64(b64), model: m, why: firstErr ? ttsWhy(firstErr) : '' };
     } catch (err) {
       lastErr = err;
-      if (!vmIsRateLimit(err)) break;
+      firstErr = firstErr || err;
+      if (!ttsCanSwitch(err)) break;
     }
   }
   if (vmIsRateLimit(lastErr)) lastErr.message = 'ติด Limit ' + (allowFallback ? 'ทุกโมเดล' : vmModelLabel(model)) + ' — รอสักพักแล้วลองใหม่';
@@ -1791,15 +1981,17 @@ async function vmGenerate() {
   const voice = $('vm-voice').value;
   const wantModel = $('vm-model').value;
   try {
-    const { pcm, model } = await vmTts(vmTtsText(text, style), voice, wantModel, true);
+    const { pcm, model, why } = await vmTts(text, voice, wantModel, true, style, msg => {
+      btn.innerHTML = '<span class="spin"></span> ' + escapeHtml(msg);
+    });
     const d = new Date();
     const time = `${d.getFullYear()}-${ap2(d.getMonth() + 1)}-${ap2(d.getDate())} - ${ap2(d.getHours())}.${ap2(d.getMinutes())}`;
-    vmTakes.unshift({ n: vmNextN++, pcm, voice, model, wantModel, styleLabel: vmStyleLabel(style),
+    vmTakes.unshift({ n: vmNextN++, pcm, voice, model, wantModel, why, styleLabel: vmStyleLabel(style),
       time, speed: 1, fname: '', urls: {}, peaks: vmPeaks(pcm) });
     vmRenderTakes();
-    toast(model !== wantModel ? `⛽ ${vmModelLabel(wantModel)} ติด Limit — ใช้ ${vmModelLabel(model)} แทน` : '✅ ได้ take ใหม่แล้ว — กด ▶ ฟังได้เลย', 3000);
+    toast(model !== wantModel ? `⛽ ${vmModelLabel(wantModel)} ${why} — ใช้ ${vmModelLabel(model)} แทน` : '✅ ได้ take ใหม่แล้ว — กด ▶ ฟังได้เลย', 3000);
   } catch (err) {
-    toast('❌ สร้างเสียงไม่สำเร็จ: ' + err.message, 4000);
+    toast('❌ สร้างเสียงไม่สำเร็จ: ' + err.message, 7000);
   } finally {
     vmBusy = false;
     btn.innerHTML = '🎙️ สร้างเสียง';
@@ -1836,7 +2028,7 @@ function vmRenderTakes() {
         </div>
         <button class="vm-x" data-act="del" aria-label="ลบ take ${t.n}">✕</button>
       </div>
-      ${t.model !== t.wantModel ? `<div class="row-warn" style="margin:0;padding:7px 10px;font-size:11.5px;">⛽ ${escapeHtml(vmModelLabel(t.wantModel))} ติด Limit — ใช้ ${escapeHtml(vmModelLabel(t.model))} แทน</div>` : ''}
+      ${t.model !== t.wantModel ? `<div class="row-warn" style="margin:0;padding:7px 10px;font-size:11.5px;">⛽ ${escapeHtml(vmModelLabel(t.wantModel))} ${escapeHtml(t.why)} — ใช้ ${escapeHtml(vmModelLabel(t.model))} แทน</div>` : ''}
       <div class="vm-wave" aria-hidden="true">${t.peaks.map(h => `<i style="height:${h}%"></i>`).join('')}</div>
       <div class="vm-speed" role="group" aria-label="ความเร็ว">${VM_SPEEDS.map(s =>
         `<button data-act="speed" data-s="${s}" class="${s === t.speed ? 'active' : ''}">${s.toFixed(1)}x</button>`).join('')}</div>
@@ -1969,7 +2161,7 @@ async function vpPlaySample(voice) {
       if (!geminiKey) { toast('⚠️ ตั้งค่า Gemini API Key ก่อนครับ'); vpClose(); toggleSettings(true); return; }
       vpBusy = voice; vpRender();
       try {
-        const { pcm } = await vmTts(vmTtsText(VM_SAMPLE_TEXT, style), voice, model, false);
+        const { pcm } = await vmTts(VM_SAMPLE_TEXT, voice, model, false, style);
         blob = vmWavBlob(pcm);
         try { await vpIdbDo('readwrite', s => s.put(blob, key)); vpKeys.add(key); } catch (e) {}
       } catch (err) {
@@ -2018,8 +2210,7 @@ function vmIsManual() { return !$('voice-pane-manual').hidden; }
 
 function vmInit() {
   $('vm-voice').innerHTML = $('tts-voice').innerHTML;
-  $('vm-model').innerHTML = Array.from($('tts-model').options)
-    .map(o => `<option value="${o.value}">${escapeHtml(vmModelLabel(o.value))}</option>`).join('');
+  tmInit();
   $('vm-presets').innerHTML = VM_STYLES.map(s =>
     `<button class="ap-pill" data-s="${escapeHtml(s.text)}">${escapeHtml(s.label)}</button>`).join('');
 
@@ -2028,7 +2219,6 @@ function vmInit() {
   $('vm-style').value = p.style != null ? p.style : VM_STYLES[0].text;
   if (p.voice && $('vm-voice').querySelector(`option[value="${CSS.escape(p.voice)}"]`)) $('vm-voice').value = p.voice;
   else $('vm-voice').value = $('tts-voice').value;
-  if (p.model && $('vm-model').querySelector(`option[value="${CSS.escape(p.model)}"]`)) $('vm-model').value = p.model;
 
   $('vm-seg-batch').addEventListener('click', () => vmSetMode('batch'));
   $('vm-seg-manual').addEventListener('click', () => vmSetMode('manual'));
@@ -2176,7 +2366,7 @@ async function generateVoiceForRow(row, modelOverride) {
   const model     = modelOverride || $('tts-model').value;
 
   try {
-    const pcmBase64  = await callGeminiTTS(text, voiceName, geminiKey, model);
+    const pcmBase64  = await ttsCall(text, voiceName, model, '');
     const wavBlob    = pcmToWavBlob(pcmBase64);
     const wavDataUrl = await blobToDataUrl(wavBlob);
 
@@ -2197,7 +2387,7 @@ async function generateVoiceForRow(row, modelOverride) {
     let retryAfterSec = null;
     const retryMatch = err.message.match(/retry in\s*([\d.]+)\s*s/i);
     if (retryMatch) retryAfterSec = Math.ceil(parseFloat(retryMatch[1]));
-    return { success: false, error: err.message, isRateLimit, retryAfterSec, model };
+    return { success: false, error: err.message, isRateLimit, retryAfterSec, model, canSwitch: ttsCanSwitch(err), why: ttsWhy(err) };
   }
 }
 
@@ -2232,7 +2422,7 @@ async function runVoiceBatch() {
     let result;
     const maxRetries = 2;
     let usedModel = $('tts-model').value;
-    const modelQueue = [usedModel, ...TTS_MODELS.filter(m => m !== usedModel)];
+    const modelQueue = tmQueue(usedModel);
 
     outer:
     for (const model of modelQueue) {
@@ -2261,7 +2451,10 @@ async function runVoiceBatch() {
         }
         break;
       }
-      if (result && !result.success && !result.isRateLimit) break;
+      if (result && !result.success && !result.isRateLimit) {
+        if (!result.canSwitch || batchStopRequested) break;
+        addBatchLog(name, 'warn', `⛽ "${model}" ${result.why} — ลองสลับ Model`);
+      }
     }
 
     if (result && result.success) {
@@ -2272,7 +2465,7 @@ async function runVoiceBatch() {
       results.failed.push({ name, error: errMsg });
       updateBatchLog(name, 'err', '❌ ' + errMsg);
 
-      if (TTS_MODELS.every(m => exhaustedModels.has(m))) {
+      if (modelQueue.every(m => exhaustedModels.has(m))) {
         addBatchLog('⛔ ระบบ', 'err', 'ติด Limit ครบทุก Model TTS แล้ว — หยุด Batch ทันที ลองใหม่ภายหลังครับ');
         batchStopRequested = true;
         break;
@@ -2361,18 +2554,23 @@ function countdownWait(totalSec, onTick) {
   });
 }
 
-async function callGeminiTTS(text, voiceName, apiKey, model) {
-  model = model || 'gemini-3.1-flash-tts-preview';
+// คืน PCM 16-bit mono 24 kHz (base64) เสมอ ไม่ว่าโมเดลจะส่ง PCM ดิบหรือ WAV มา
+async function callGeminiTTS(text, voiceName, apiKey, model, style) {
+  model = model || TTS_MODELS[0];
+  const newGen = tmIsNewGen(model);
+  const part = newGen
+    ? { text: ttsNewGenText(text), ...(style ? { speech_metadata: { style } } : {}) }
+    : { text: style ? `${style}: ${text}` : text };
   const res = await fetchWithTimeout(
     `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        contents: [{ parts: [{ text }] }],
+        contents: [{ role: 'user', parts: [part] }],
         generationConfig: {
           responseModalities: ['AUDIO'],
-          speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName } } }
+          speechConfig: { voiceConfig: newGen ? { voice: voiceName } : { prebuiltVoiceConfig: { voiceName } } }
         }
       })
     },
@@ -2387,11 +2585,42 @@ async function callGeminiTTS(text, voiceName, apiKey, model) {
     throw err;
   }
 
-  const part = data.candidates?.[0]?.content?.parts?.[0];
-  const inlineData = part?.inlineData || part?.inline_data;
-  if (!inlineData?.data) throw new Error('Gemini ไม่ส่งข้อมูลเสียงกลับมา (ลองเปลี่ยนเสียงหรือบทพากย์)');
+  const cand = data.candidates?.[0];
+  const chunks = (cand?.content?.parts || []).map(p => (p.inlineData || p.inline_data)?.data).filter(Boolean);
+  const pcm = chunks.map(c => ttsStripWav(atob(c))).join('');
+  if (!pcm) throw ttsNoAudioError(data.promptFeedback?.blockReason, cand?.finishReason);
+  return btoa(pcm);
+}
 
-  return inlineData.data;
+function ttsNoAudioError(blockReason, finishReason) {
+  const code = blockReason || finishReason || 'ไม่ระบุ';
+  const filtered = !!blockReason || /SAFETY|PROHIBITED|BLOCKLIST|SPII|RECITATION/.test(code);
+  const err = new Error(filtered
+    ? `Gemini ไม่ยอมอ่านบทนี้ (${code}) — ลองแก้คำหรือแบ่งบทเป็นท่อนสั้น`
+    : `Gemini ไม่ส่งข้อมูลเสียงกลับมา (${code}) — ลองใหม่อีกครั้ง หรือแบ่งบทให้สั้นลง`);
+  err.noAudio = true;
+  err.blocked = !!blockReason;
+  return err;
+}
+
+// รุ่นตั้งแต่ 3.8 ส่งมาเป็น WAV — ตัดหัวไฟล์ออก ไม่งั้นได้เสียงแกรกตอนต้น (PCM ดิบคืนตามเดิม)
+function ttsStripWav(bin) {
+  if (bin.slice(0, 4) !== 'RIFF' || bin.slice(8, 12) !== 'WAVE') return bin;
+  const u = (o, n) => { let v = 0; for (let i = n - 1; i >= 0; i--) v = v * 256 + bin.charCodeAt(o + i); return v; };
+  for (let o = 12; o + 8 <= bin.length;) {
+    const id = bin.slice(o, o + 4), size = u(o + 4, 4), body = o + 8;
+    if (id === 'fmt ' && (u(body + 2, 2) !== 1 || u(body + 4, 4) !== 24000 || u(body + 14, 2) !== 16))
+      throw new Error('โมเดลนี้ส่งไฟล์เสียงรูปแบบที่แอปยังไม่รองรับ');
+    if (id === 'data') return bin.slice(body, body + size);
+    o = body + size + (size % 2);
+  }
+  return '';
+}
+
+// แท็ก [excited] ฯลฯ เป็นแบบของรุ่นเก่า — รุ่นใหม่อาจอ่านออกเสียง จึงแปลงเฉพาะที่มีคู่ ที่เหลือตัดออก
+function ttsNewGenText(text) {
+  return text.replace(/\[([a-z][a-z ,'-]*)\]\s*/gi, (_, tag) =>
+    /pause/i.test(tag) ? '<short pause> ' : /laugh|chuckle|giggle/i.test(tag) ? '<laugh> ' : /sigh/i.test(tag) ? '<sigh> ' : '');
 }
 
 function pcmToWavBlob(base64Pcm, sampleRate = 24000, numChannels = 1, bitsPerSample = 16) {
